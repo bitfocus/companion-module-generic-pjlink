@@ -1,9 +1,11 @@
 /* eslint-disable no-useless-escape */
-import { combineRgb, Regex, TCPHelper } from '@companion-module/base'
-import { runEntrypoint, InstanceBase, InstanceStatus } from '@companion-module/base'
+import { combineRgb, TCPHelper } from '@companion-module/base'
+import { InstanceBase, InstanceStatus } from '@companion-module/base'
 import crypto from 'crypto'
 import * as CONFIG from './choices.js'
 import { UpgradeScripts } from './upgrades.js'
+
+export { UpgradeScripts }
 
 function ar2obj(a) {
 	return a.map((e, i) => ({ id: `${i}`, label: e }))
@@ -18,7 +20,7 @@ function splitCmd(cmd) {
 	return cmd.split(/[=\ ]/)[0]
 }
 
-class PJInstance extends InstanceBase {
+export default class PJInstance extends InstanceBase {
 	constructor(internal) {
 		super(internal)
 	}
@@ -558,7 +560,7 @@ class PJInstance extends InstanceBase {
 						this.log('debug', `PJLINK: >> ${nextCmd}`)
 					}
 					this.lastCmd = splitCmd(nextCmd)
-					await this.socket?.send(this.passwordstring + nextCmd + '\r')
+					await this.socket?.sendAsync(this.passwordstring + nextCmd + '\r')
 				} else {
 					if (this.socketTimer) {
 						clearInterval(this.socketTimer)
@@ -574,7 +576,7 @@ class PJInstance extends InstanceBase {
 							let cmd = this.commands.shift()
 							this.connect_time = Date.now()
 							this.lastCmd = splitCmd(cmd)
-							await this.socket.send(this.passwordstring + cmd + '\r')
+							await this.socket.sendAsync(this.passwordstring + cmd + '\r')
 							clearInterval(this.socketTimer)
 							delete this.socketTimer
 						} else {
@@ -630,7 +632,7 @@ class PJInstance extends InstanceBase {
 		} else if (this.lastCmd == null && cued == 0 && this.pjConnected) {
 			// no outstanding commands, send immediately
 			try {
-				await this.socket.send(this.passwordstring + cmd + '\r')
+				await this.socket.sendAsync(this.passwordstring + cmd + '\r')
 				sent = true
 				this.lastCmd = splitCmd(cmd)
 			} catch (error) {
@@ -670,6 +672,8 @@ class PJInstance extends InstanceBase {
 				id: 'pollTime',
 				label: 'Enter polling time in seconds',
 				default: 5,
+				min: 1,
+				max: 3600,
 			},
 			{
 				type: 'checkbox',
@@ -749,16 +753,18 @@ class PJInstance extends InstanceBase {
 						type: 'dropdown',
 						label: 'Select input',
 						id: 'inputNum',
-						//default: this.projector.inputNames[0],
+						default: this.projector.inputNames[0]?.id ?? '31',
 						choices: this.projector.inputNames,
 					},
 				],
 			},
 			volumeUp: {
 				name: 'Speaker Volume - Increase by 1 (Class 2 only)',
+				options: [],
 			},
 			volumeDown: {
 				name: 'Speaker Volume - Decrease by 1 (Class 2 only)',
+				options: [],
 			},
 		}
 		for (let cmd in actions) {
@@ -784,15 +790,17 @@ class PJInstance extends InstanceBase {
 		const backgroundColorDefault = colorBlack
 		const backgroundColorAlternative = colorYellow
 
-		let presets = []
+		const presets = {}
+		const inputPresetIds = []
+		const mutePresetIds = []
 
 		for (const input of this.projector.inputNames.sort(function (a, b) {
 			return a.label.localeCompare(b.label)
 		})) {
+			inputPresetIds.push(`input_${input.id}`)
 			presets[`input_${input.id}`] = {
-				category: `Inputs`,
 				name: `Input ${input.label}`,
-				type: 'button',
+				type: 'simple',
 				style: {
 					text: `${input.label}`,
 					color: foregroundColorDefault,
@@ -801,7 +809,7 @@ class PJInstance extends InstanceBase {
 				feedbacks: [
 					{
 						feedbackId: 'projectorInput',
-						defaultStyle: {
+						style: {
 							color: foregroundColorAlternative,
 							bgcolor: backgroundColorAlternative,
 						},
@@ -823,10 +831,10 @@ class PJInstance extends InstanceBase {
 		}
 
 		for (const mute of ar2obj(CONFIG.MUTE_ITEM)) {
+			mutePresetIds.push(`mute_${mute.id}`)
 			presets[`mute_${mute.id}`] = {
-				category: `A/V Mute`,
 				name: `${mute.label}`,
-				type: 'button',
+				type: 'simple',
 				style: {
 					text: `${mute.label}`,
 					color: foregroundColorDefault,
@@ -835,7 +843,7 @@ class PJInstance extends InstanceBase {
 				feedbacks: [
 					{
 						feedbackId: 'muteState',
-						defaultStyle: {
+						style: {
 							color: foregroundColorAlternative,
 							bgcolor: backgroundColorAlternative,
 						},
@@ -855,7 +863,11 @@ class PJInstance extends InstanceBase {
 				],
 			}
 		}
-		this.setPresetDefinitions(presets)
+		const structure = [
+			{ id: 'inputs', name: 'Inputs', definitions: inputPresetIds },
+			{ id: 'av_mute', name: 'A/V Mute', definitions: mutePresetIds },
+		]
+		this.setPresetDefinitions(structure, presets)
 	}
 
 	doAction(action) {
@@ -922,207 +934,48 @@ class PJInstance extends InstanceBase {
 	}
 
 	init_variables(rebuild = false) {
-		var variables = []
-
-		variables.push({
-			name: 'Projector Class',
-			variableId: 'projectorClass',
-		})
-
-		variables.push({
-			name: 'Projector Name',
-			variableId: 'projectorName',
-		})
-
-		variables.push({
-			name: 'Projector Manufacturer',
-			variableId: 'projectorMake',
-		})
-
-		variables.push({
-			name: 'Projector Product Name',
-			variableId: 'projectorModel',
-		})
-
-		variables.push({
-			name: 'Projector Other Info',
-			variableId: 'projectorOther',
-		})
-
-		variables.push({
-			name: 'Error Status - Fan',
-			variableId: 'errorFan',
-		})
-
-		variables.push({
-			name: 'Error Status - Lamp',
-			variableId: 'errorLamp',
-		})
-
-		variables.push({
-			name: 'Error Status - Temp',
-			variableId: 'errorTemp',
-		})
-
-		variables.push({
-			name: 'Error Status - Cover',
-			variableId: 'errorCover',
-		})
-
-		variables.push({
-			name: 'Error Status - Filter',
-			variableId: 'errorFilter',
-		})
-
-		variables.push({
-			name: 'Error Status - Other',
-			variableId: 'errorOther',
-		})
-
-		variables.push({
-			name: 'Freeze Status',
-			variableId: 'freezeState',
-		})
-
-		variables.push({
-			name: 'Input Horizontal Resolution',
-			variableId: 'inputHorzRes',
-		})
-
-		variables.push({
-			name: 'Recommended Vertical Resolution',
-			variableId: 'recVertRes',
-		})
-
-		variables.push({
-			name: 'Recommended Horizontal Resolution',
-			variableId: 'recHorzRes',
-		})
-
-		variables.push({
-			name: 'Input Vertical Resolution',
-			variableId: 'inputVertRes',
-		})
-
-		variables.push({
-			name: 'Lamp 1 Hours',
-			variableId: 'lamp1Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 2 Hours',
-			variableId: 'lamp2Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 3 Hours',
-			variableId: 'lamp3Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 4 Hours',
-			variableId: 'lamp4Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 5 Hours',
-			variableId: 'lamp5Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 6 Hours',
-			variableId: 'lamp6Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 7 Hours',
-			variableId: 'lamp7Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 8 Hours',
-			variableId: 'lamp8Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 1 On',
-			variableId: 'lamp1On',
-		})
-
-		variables.push({
-			name: 'Lamp 2 On',
-			variableId: 'lamp2On',
-		})
-
-		variables.push({
-			name: 'Lamp 3 On',
-			variableId: 'lamp3On',
-		})
-
-		variables.push({
-			name: 'Lamp 4 On',
-			variableId: 'lamp4On',
-		})
-
-		variables.push({
-			name: 'Lamp 5 On',
-			variableId: 'lamp5On',
-		})
-
-		variables.push({
-			name: 'Lamp 6 On',
-			variableId: 'lamp6On',
-		})
-
-		variables.push({
-			name: 'Lamp 7 On',
-			variableId: 'lamp7On',
-		})
-
-		variables.push({
-			name: 'Lamp 8 On',
-			variableId: 'lamp8On',
-		})
-
-		variables.push({
-			name: 'Serial Number',
-			variableId: 'serialNumber',
-		})
-
-		variables.push({
-			name: 'Software Version',
-			variableId: 'softwareVer',
-		})
-
-		variables.push({
-			name: 'Filter Usage Time',
-			variableId: 'filterUsageTime',
-		})
-
-		variables.push({
-			name: 'Filter Replacement Model Number',
-			variableId: 'filterReplacement',
-		})
-
-		variables.push({
-			name: 'Lamp Replacement Model Number',
-			variableId: 'lampReplacement',
-		})
-
-		variables.push({
-			name: 'Mute Status',
-			variableId: 'muteState',
-		})
-
-		variables.push({
-			name: 'Projector Power Status',
-			variableId: 'powerState',
-		})
-
-		variables.push({
-			name: 'Projector Input',
-			variableId: 'projectorInput',
-		})
+		const variables = {
+			projectorClass: { name: 'Projector Class' },
+			projectorName: { name: 'Projector Name' },
+			projectorMake: { name: 'Projector Manufacturer' },
+			projectorModel: { name: 'Projector Product Name' },
+			projectorOther: { name: 'Projector Other Info' },
+			errorFan: { name: 'Error Status - Fan' },
+			errorLamp: { name: 'Error Status - Lamp' },
+			errorTemp: { name: 'Error Status - Temp' },
+			errorCover: { name: 'Error Status - Cover' },
+			errorFilter: { name: 'Error Status - Filter' },
+			errorOther: { name: 'Error Status - Other' },
+			freezeState: { name: 'Freeze Status' },
+			inputHorzRes: { name: 'Input Horizontal Resolution' },
+			recVertRes: { name: 'Recommended Vertical Resolution' },
+			recHorzRes: { name: 'Recommended Horizontal Resolution' },
+			inputVertRes: { name: 'Input Vertical Resolution' },
+			lamp1Hrs: { name: 'Lamp 1 Hours' },
+			lamp2Hrs: { name: 'Lamp 2 Hours' },
+			lamp3Hrs: { name: 'Lamp 3 Hours' },
+			lamp4Hrs: { name: 'Lamp 4 Hours' },
+			lamp5Hrs: { name: 'Lamp 5 Hours' },
+			lamp6Hrs: { name: 'Lamp 6 Hours' },
+			lamp7Hrs: { name: 'Lamp 7 Hours' },
+			lamp8Hrs: { name: 'Lamp 8 Hours' },
+			lamp1On: { name: 'Lamp 1 On' },
+			lamp2On: { name: 'Lamp 2 On' },
+			lamp3On: { name: 'Lamp 3 On' },
+			lamp4On: { name: 'Lamp 4 On' },
+			lamp5On: { name: 'Lamp 5 On' },
+			lamp6On: { name: 'Lamp 6 On' },
+			lamp7On: { name: 'Lamp 7 On' },
+			lamp8On: { name: 'Lamp 8 On' },
+			serialNumber: { name: 'Serial Number' },
+			softwareVer: { name: 'Software Version' },
+			filterUsageTime: { name: 'Filter Usage Time' },
+			filterReplacement: { name: 'Filter Replacement Model Number' },
+			lampReplacement: { name: 'Lamp Replacement Model Number' },
+			muteState: { name: 'Mute Status' },
+			powerState: { name: 'Projector Power Status' },
+			projectorInput: { name: 'Projector Input' },
+		}
 
 		this.setVariableDefinitions(variables)
 
@@ -1224,6 +1077,7 @@ class PJInstance extends InstanceBase {
 						id: 'lampHour',
 						default: 10000,
 						min: 0,
+						max: 1000000,
 					},
 				],
 				callback: async (feedback, context) => {
@@ -1456,4 +1310,3 @@ class PJInstance extends InstanceBase {
 		}
 	}
 }
-runEntrypoint(PJInstance, UpgradeScripts)
