@@ -114,8 +114,13 @@ export default class PJInstance extends InstanceBase {
 		this.inFlight = null
 		// commands the projector answered with ERR1 (not supported)
 		this.unsupported = new Set()
-		// try PJLink 2.10 SHA256 authentication first, fall back to MD5 (spec 5.1)
-		this.authMode = 'sha256'
+		// Authenticate with MD5 first: class 1 and class 2 projectors accept it. Ask for
+		// PJLink 2.10 SHA256 (spec 5.1) only once CLSS says the projector is class 2, since
+		// some class 1 devices, JBMIA's PJLinkTEST4CNT among them, stop answering anyone
+		// after a 'PJLINK 2' query. sha256Refused remembers a projector that can't do it.
+		this.authMode = 'md5'
+		this.sha256Refused = false
+		this.authRequired = false
 		this.authStage = 'greeting'
 
 		this.init_variables()
@@ -137,6 +142,11 @@ export default class PJInstance extends InstanceBase {
 			if (this.authStage === 'security') {
 				// an older projector answering the 'PJLINK 2' query with an error
 				this.fallbackToMd5('the projector rejected the PJLINK 2 security query')
+				return
+			}
+			if (this.authMode === 'sha256') {
+				// SHA256 is only tried after the password worked with MD5
+				this.fallbackToMd5('the projector rejected the SHA256 digest')
 				return
 			}
 			let restart = 15000
@@ -183,9 +193,11 @@ export default class PJInstance extends InstanceBase {
 
 		if ('PJLINK 0' == line) {
 			this.log('debug', 'Projector does not need password')
+			this.authRequired = false
 			this.passwordstring = ''
 			this.authenticated()
 		} else if ((code = data.match(/^PJLINK 1 (\S+)/i))) {
+			this.authRequired = true
 			if (this.authMode === 'md5') {
 				this.passwordstring = md5Auth(code[1], this.password())
 				this.authenticated()
@@ -213,6 +225,7 @@ export default class PJInstance extends InstanceBase {
 	fallbackToMd5(reason) {
 		this.log('info', `Using MD5 authentication: ${reason}`)
 		this.authMode = 'md5'
+		this.sha256Refused = true
 		this.init_tcp()
 	}
 
@@ -295,6 +308,7 @@ export default class PJInstance extends InstanceBase {
 				if (this.authStage === 'security') {
 					// session dropped while asking about SHA256 support
 					this.authMode = 'md5'
+					this.sha256Refused = true
 				}
 				if (this.lastStatus != InstanceStatus.Error + ';' + err.name) {
 					this.updateStatus(InstanceStatus.Error, 'Network ' + err.message)
@@ -331,6 +345,7 @@ export default class PJInstance extends InstanceBase {
 				if (this.authStage === 'security') {
 					// session dropped while asking about SHA256 support
 					this.authMode = 'md5'
+					this.sha256Refused = true
 				}
 				if (this.lastStatus != InstanceStatus.Error + ';Disc') {
 					this.log('error', 'Projector Disconnected')
@@ -474,6 +489,13 @@ export default class PJInstance extends InstanceBase {
 			case '%1CLSS':
 				this.projector.class = resp
 				this.setVariableValues({ projectorClass: resp })
+				if (resp === '2' && this.authRequired && this.authMode === 'md5' && !this.sha256Refused) {
+					// a class 2 projector may support PJLink 2.10 SHA256: ask on a new connection
+					this.log('info', 'Class 2 projector: connecting again to try SHA256 authentication')
+					this.authMode = 'sha256'
+					this.init_tcp()
+					break
+				}
 				await this.getProjectorDetails()
 				break
 			case '%1NAME':
