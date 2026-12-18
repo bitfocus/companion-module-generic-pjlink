@@ -608,7 +608,9 @@ export default class PJInstance extends InstanceBase {
 				}
 			})
 
-			this.socket.connect()
+			// TCPHelper connects by itself once these handlers are installed. Calling connect()
+			// here as well made it connect a second time, which fails with EISCONN when the
+			// first connection is already up.
 		}
 	}
 
