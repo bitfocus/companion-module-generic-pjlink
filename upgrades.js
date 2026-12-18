@@ -98,4 +98,24 @@ export const UpgradeScripts = [
 		}
 		return result
 	},
+
+	function (context, props) {
+		// The mute action no longer offers 'Not Muted' (item 0): PJLink AVMT has no such item.
+		// 'Not Muted: On' unmuted everything, 'Off' muted everything, 'Toggle' toggled both.
+		const result = {
+			updatedConfig: null,
+			updatedActions: [],
+			updatedFeedbacks: [],
+		}
+
+		for (let action of props.actions) {
+			if ('muteState' == action.actionId && getOpt(action.options, 'item') == '0') {
+				const state = String(getOpt(action.options, 'opt') ?? '1')
+				setOpt(action.options, 'item', '3')
+				setOpt(action.options, 'opt', { 0: '1', 1: '0', 2: '2' }[state] ?? state)
+				result.updatedActions.push(action)
+			}
+		}
+		return result
+	},
 ]
