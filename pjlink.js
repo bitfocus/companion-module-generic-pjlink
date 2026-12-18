@@ -733,6 +733,11 @@ export default class PJInstance extends InstanceBase {
 				// not connected after all: keep it for the next connection
 				this.inFlight = null
 				this.commands.unshift(cmd)
+			} else {
+				// Send the digest only with the first command on a connection. Later commands
+				// may omit it (5.3), and some projectors, including JBMIA's PJLinkTEST4CNT,
+				// accept it only once and answer a repeated digest with a bare CR.
+				this.passwordstring = ''
 			}
 		} catch (error) {
 			this.log('debug', `Could not send ${cmd}: ${error.message}`)
