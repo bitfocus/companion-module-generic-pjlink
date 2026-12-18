@@ -1,7 +1,21 @@
-import { CreateConvertToBooleanFeedbackUpgradeScript } from '@companion-module/base'
+// Since @companion-module/base 2.0, Companion hands upgrade scripts option values as
+// `{ isExpression, value }` objects. These scripts were written when options were plain
+// values, so read and write them through these helpers. A plain value is still accepted,
+// in case one is passed in.
+function getOpt(options, key) {
+	const opt = options[key]
+	if (opt && typeof opt === 'object' && 'isExpression' in opt) {
+		return opt.isExpression ? undefined : opt.value
+	}
+	return opt
+}
+
+function setOpt(options, key, value) {
+	options[key] = { isExpression: false, value }
+}
 
 export const UpgradeScripts = [
-	function(context, props) {
+	function (context, props) {
 		const result = {
 			updatedConfig: null,
 			updatedActions: [],
@@ -15,60 +29,28 @@ export const UpgradeScripts = [
 			}
 		}
 
+		const renames = {
+			powerOn: ['powerState', '1'],
+			powerOff: ['powerState', '0'],
+			shutterOpen: ['muteState', '30'],
+			shutterClose: ['muteState', '31'],
+			freeze: ['freezeState', '1'],
+			unfreeze: ['freezeState', '0'],
+		}
+
 		for (let action of props.actions) {
-			let changed = false
-			switch (action.actionId) {
-				case 'powerOn':
-					{
-						action.actionId = 'powerState'
-						action.options.opt = '1'
-						changed = true
-					}
-					break
-				case 'powerOff':
-					{
-						action.actionId = 'powerState'
-						action.options.opt = '0'
-						changed = true
-					}
-					break
-				case 'shutterOpen':
-					{
-						action.actionId = 'muteState'
-						action.options.opt = '30'
-						changed = true
-					}
-					break
-				case 'shutterClose':
-					{
-						action.actionId = 'muteState'
-						action.options.opt = '31'
-						changed = true
-					}
-					break
-				case 'freeze':
-					{
-						action.actionId = 'freezeState'
-						action.options.opt = '1'
-						changed = true
-					}
-					break
-				case 'unfreeze':
-					{
-						action.actionId = 'freezeState'
-						action.options.opt = '0'
-						changed = true
-					}
-					break
-			}
-			if (changed) {
+			const rename = renames[action.actionId]
+			if (rename) {
+				action.actionId = rename[0]
+				setOpt(action.options, 'opt', rename[1])
 				result.updatedActions.push(action)
 			}
 		}
 		return result
 	},
 
-	function (context,props) { // was broken in original upgradescipts
+	function (context, props) {
+		// was broken in original upgradescipts
 		const result = {
 			updatedConfig: null,
 			updatedActions: [],
@@ -87,12 +69,14 @@ export const UpgradeScripts = [
 		for (let action of props.actions) {
 			let changed = false
 			if ('muteState' == action.actionId) {
-				if (action.options.opt.length == 2) {
-					action.options.opt = action.options.opt.slice(1, 2)
-					action.options.item = action.options.opt.slice(0, 1)
+				const opt = getOpt(action.options, 'opt')
+				if (typeof opt === 'string' && opt.length == 2) {
+					// '31' was item 3 (A/V), state 1 (on)
+					setOpt(action.options, 'item', opt.slice(0, 1))
+					setOpt(action.options, 'opt', opt.slice(1, 2))
 					changed = true
 				} else if (action.options.item == undefined) {
-					action.options.item = '3'
+					setOpt(action.options, 'item', '3')
 					changed = true
 				}
 			}
@@ -101,17 +85,17 @@ export const UpgradeScripts = [
 			}
 		}
 
-
 		for (let fb of props.feedbacks) {
 			if ('muteState' == fb.feedbackId) {
-				if (fb.options.muteState) {
-					fb.options.item = fb.options.muteState.slice(0, 1)
-					fb.options.opt = fb.options.muteState.slice(1, 2)
+				const muteState = getOpt(fb.options, 'muteState')
+				if (typeof muteState === 'string' && muteState.length == 2) {
+					setOpt(fb.options, 'item', muteState.slice(0, 1))
+					setOpt(fb.options, 'opt', muteState.slice(1, 2))
 				}
 				delete fb.options.muteState
 				result.updatedFeedbacks.push(fb)
 			}
 		}
 		return result
-	}
+	},
 ]
