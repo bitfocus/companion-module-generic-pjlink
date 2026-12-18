@@ -323,9 +323,9 @@ export default class PJInstance extends InstanceBase {
 					this.authMode = 'md5'
 					this.sha256Refused = true
 				}
-				if (this.lastStatus != InstanceStatus.Error + ';' + err.name) {
-					this.updateStatus(InstanceStatus.Error, 'Network ' + err.message)
-					this.lastStatus = InstanceStatus.Error + ';' + err.name
+				if (this.lastStatus != InstanceStatus.ConnectionFailure + ';' + err.name) {
+					this.updateStatus(InstanceStatus.ConnectionFailure, 'Network ' + err.message)
+					this.lastStatus = InstanceStatus.ConnectionFailure + ';' + err.name
 					this.log('error', 'Network ' + err.message)
 				}
 				this.closeSocket()
@@ -360,10 +360,10 @@ export default class PJInstance extends InstanceBase {
 					this.authMode = 'md5'
 					this.sha256Refused = true
 				}
-				if (this.lastStatus != InstanceStatus.Error + ';Disc') {
+				if (this.lastStatus != InstanceStatus.Disconnected + ';Disc') {
 					this.log('error', 'Projector Disconnected')
-					this.updateStatus(InstanceStatus.Error, 'Disconnected')
-					this.lastStatus = InstanceStatus.Error + ';Disc'
+					this.updateStatus(InstanceStatus.Disconnected, 'Disconnected')
+					this.lastStatus = InstanceStatus.Disconnected + ';Disc'
 				}
 				this.closeSocket()
 				this.log('debug', 'Disconnected')
@@ -494,7 +494,7 @@ export default class PJInstance extends InstanceBase {
 			case '4':
 				errorText = 'Projector/Display failure'
 				newState = 'error'
-				newStatus = InstanceStatus.Error
+				newStatus = InstanceStatus.UnknownError
 				break
 		}
 		if (newStatus === null) {
