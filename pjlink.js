@@ -102,6 +102,11 @@ export default class PJInstance extends InstanceBase {
 		// for lamp hours
 		this.projector.isLaser = false
 		this.badPassword = false
+		// passwordAccepted: the projector has answered a command sent with our digest.
+		// authFailures: PJLINK ERRA replies in a row; authErrorLogged: logged for this run.
+		this.passwordAccepted = false
+		this.authFailures = 0
+		this.authErrorLogged = false
 		this.projector.freezeState = '0'
 		this.projector.muteState = '00'
 		this.projector.powerState = '0'
@@ -149,15 +154,22 @@ export default class PJInstance extends InstanceBase {
 				this.fallbackToMd5('the projector rejected the SHA256 digest')
 				return
 			}
+			// A password that worked before may fail once if the projector reset its own
+			// digest: try again after 1 s. Otherwise it is wrong: report it and wait 15 s.
+			this.authFailures++
 			let restart = 15000
-			if ('ok' == String(this.lastStatus ?? '').split(';')[0]) {
-				//projector reset its own digest
+			if (this.passwordAccepted && this.authFailures == 1) {
+				this.log('debug', 'Password not accepted, trying again')
 				restart = 1000
-			} else if (this.lastStatus != InstanceStatus.ConnectionFailure + ';Auth') {
-				this.log('error', 'Authentication error. Password not accepted by projector')
-				this.updateStatus(InstanceStatus.ConnectionFailure, 'Authentication error')
-				this.lastStatus = InstanceStatus.ConnectionFailure + ';Auth'
+			} else {
+				if (!this.authErrorLogged) {
+					this.log('error', 'Authentication error. Password not accepted by projector')
+					this.authErrorLogged = true
+				}
+				this.updateStatus(InstanceStatus.AuthenticationFailure, 'Authentication error')
+				this.lastStatus = InstanceStatus.AuthenticationFailure + ';Auth'
 			}
+			this.passwordAccepted = false
 			this.commands.length = 0
 			this.inFlight = null
 			this.pjConnected = false
@@ -234,7 +246,8 @@ export default class PJInstance extends InstanceBase {
 		this.awaitingSince = null
 		this.authOK = true
 		this.badPassword = false
-		if (this.lastStatus != InstanceStatus.Ok + ';Auth') {
+		// with a password, wait for the projector to accept it (see handleLine)
+		if (!this.authRequired && this.lastStatus != InstanceStatus.Ok + ';Auth') {
 			this.updateStatus(InstanceStatus.Ok, 'Auth OK')
 			this.lastStatus = InstanceStatus.Ok + ';Auth'
 		}
@@ -401,6 +414,17 @@ export default class PJInstance extends InstanceBase {
 			// anything but 'PJLINK 2 <random>' means no SHA256 support
 			this.fallbackToMd5(`unexpected reply to the PJLINK 2 security query: ${data}`)
 			return
+		}
+
+		if (this.authRequired && !this.passwordAccepted) {
+			// any reply but PJLINK ERRA means the projector accepted the digest (5.2)
+			this.passwordAccepted = true
+			this.authFailures = 0
+			this.authErrorLogged = false
+			if (this.lastStatus != InstanceStatus.Ok + ';Auth') {
+				this.updateStatus(InstanceStatus.Ok, 'Auth OK')
+				this.lastStatus = InstanceStatus.Ok + ';Auth'
+			}
 		}
 
 		if ((args = data.match(/^(%\d\w{4})=ERR([1-4])$/i))) {
