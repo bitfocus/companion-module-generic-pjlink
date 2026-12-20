@@ -1,9 +1,13 @@
 /* eslint-disable no-useless-escape */
-import { combineRgb, Regex, TCPHelper } from '@companion-module/base'
-import { runEntrypoint, InstanceBase, InstanceStatus } from '@companion-module/base'
+import { combineRgb, TCPHelper } from '@companion-module/base'
+import { InstanceBase, InstanceStatus } from '@companion-module/base'
 import crypto from 'crypto'
+import { StringDecoder } from 'string_decoder'
 import * as CONFIG from './choices.js'
 import { UpgradeScripts } from './upgrades.js'
+import { md5Auth, sha256Auth } from './auth.js'
+
+export { UpgradeScripts }
 
 function ar2obj(a) {
 	return a.map((e, i) => ({ id: `${i}`, label: e }))
@@ -18,7 +22,26 @@ function splitCmd(cmd) {
 	return cmd.split(/[=\ ]/)[0]
 }
 
-class PJInstance extends InstanceBase {
+// The projector replies within 2 s (spec 6, 'Response method'); allow some slack
+const REPLY_TIMEOUT_MS = 5000
+// Reconnect after this many replies in a row go missing
+const MAX_MISSED_REPLIES = 2
+// The projector closes the connection 30 s after its last reply (spec 5.4)
+const IDLE_DISCONNECT_MS = 25000
+
+function genericInputLabel(num) {
+	return `${CONFIG.INPUT_CLASS[num?.[0]] ?? 'Input'} ${num?.[1]} (${num})`
+}
+
+// IRES/RRES reply '<h>x<v>', or '-' for no signal and '*' for an unknown signal (spec 4.18, 4.19)
+function parseResolution(resp) {
+	if (resp == '-') return ['No signal', 'No signal']
+	if (resp == '*') return ['Unknown', 'Unknown']
+	const res = resp.split('x')
+	return [res[0], res[1] ?? '']
+}
+
+export default class PJInstance extends InstanceBase {
 	constructor(internal) {
 		super(internal)
 	}
@@ -50,6 +73,11 @@ class PJInstance extends InstanceBase {
 			delete this.restartTimer
 		}
 
+		if (this.housekeepingTimer !== undefined) {
+			clearInterval(this.housekeepingTimer)
+			delete this.housekeepingTimer
+		}
+
 		if (!restart) {
 			this.log('debug', `Destroy ${this.id}`)
 		}
@@ -74,6 +102,11 @@ class PJInstance extends InstanceBase {
 		// for lamp hours
 		this.projector.isLaser = false
 		this.badPassword = false
+		// passwordAccepted: the projector has answered a command sent with our digest.
+		// authFailures: PJLINK ERRA replies in a row; authErrorLogged: logged for this run.
+		this.passwordAccepted = false
+		this.authFailures = 0
+		this.authErrorLogged = false
 		this.projector.freezeState = '0'
 		this.projector.muteState = '00'
 		this.projector.powerState = '0'
@@ -83,67 +116,151 @@ class PJInstance extends InstanceBase {
 		this.needInputs = true
 
 		this.commands = []
+		this.inFlight = null
+		// commands the projector answered with ERR1 (not supported)
+		this.unsupported = new Set()
+		// Authenticate with MD5 first: class 1 and class 2 projectors accept it. Ask for
+		// PJLink 2.10 SHA256 (spec 5.1) only once CLSS says the projector is class 2, since
+		// some class 1 devices, JBMIA's PJLinkTEST4CNT among them, stop answering anyone
+		// after a 'PJLINK 2' query. sha256Refused remembers a projector that can't do it.
+		this.authMode = 'md5'
+		this.sha256Refused = false
+		this.authRequired = false
+		this.authStage = 'greeting'
 
 		this.init_variables()
 		this.updateDynamicContent() // Update all dynamic content
 		this.init_tcp()
+
+		this.housekeepingTimer = setInterval(this.housekeeping.bind(this), 250)
 	}
 
-	async check_auth(data, cb) {
-		let code = []
-		let restart = 15000
+	/**
+	 * Handle a 'PJLINK ...' line: the greeting after connecting, the reply to 'PJLINK 2',
+	 * or 'PJLINK ERRA' (spec 5.1, 5.2)
+	 */
+	async check_auth(data) {
+		const line = data.toUpperCase()
+		let code
 
-		if ('PJLINK ERRA' == data.toUpperCase()) {
-			if ('ok' == this.lastStatus.split(';')[0]) {
-				//projector reset its own digest
-				restart = 1000
-			} else if (this.lastStatus != InstanceStatus.ConnectionFailure + ';Auth') {
-				this.log('error', 'Authentication error. Password not accepted by projector')
-				this.updateStatus(InstanceStatus.ConnectionFailure, 'Authentication error')
-				this.lastStatus = InstanceStatus.ConnectionFailure + ';Auth'
-				restart = 15000
+		if ('PJLINK ERRA' == line) {
+			if (this.authStage === 'security') {
+				// an older projector answering the 'PJLINK 2' query with an error
+				this.fallbackToMd5('the projector rejected the PJLINK 2 security query')
+				return
 			}
+			if (this.authMode === 'sha256') {
+				// SHA256 is only tried after the password worked with MD5
+				this.fallbackToMd5('the projector rejected the SHA256 digest')
+				return
+			}
+			// A password that worked before may fail once if the projector reset its own
+			// digest: try again after 1 s. Otherwise it is wrong: report it and wait 15 s.
+			this.authFailures++
+			let restart = 15000
+			if (this.passwordAccepted && this.authFailures == 1) {
+				this.log('debug', 'Password not accepted, trying again')
+				restart = 1000
+			} else {
+				if (!this.authErrorLogged) {
+					this.log('error', 'Authentication error. Password not accepted by projector')
+					this.authErrorLogged = true
+				}
+				this.updateStatus(InstanceStatus.AuthenticationFailure, 'Authentication error')
+				this.lastStatus = InstanceStatus.AuthenticationFailure + ';Auth'
+			}
+			this.passwordAccepted = false
 			this.commands.length = 0
+			this.inFlight = null
 			this.pjConnected = false
 			this.badPassword = true
 			this.authOK = false
+			this.authStage = 'greeting'
 			this.passwordstring = ''
 			if (this.socket) {
 				this.socket.destroy()
 			}
 			delete this.socket
 			this.restartSocket(restart)
-		} else {
-			if ('PJLINK 0' == data.toUpperCase()) {
-				this.log('debug', 'Projector does not need password')
-				this.passwordstring = ''
-				this.authOK = true
-				this.badPassword = false
-			} else if ((code = data.match(/^PJLINK 1 (\S+)/i))) {
-				let digest = code[1] + this.config.password
-				let hasher = crypto.createHash('md5')
-				this.passwordstring = hasher.update(digest, 'utf-8').digest('hex')
-				this.authOK = true
-			}
-			if (this.lastStatus != InstanceStatus.Ok + ';Auth') {
-				this.updateStatus(InstanceStatus.Ok, 'Auth OK')
-				this.lastStatus = InstanceStatus.Ok + ';Auth'
-			}
+			return
+		}
 
-			//Query Projector Class
-			await this.sendCmd('%1CLSS ?')
-			if (this.poll_interval) {
-				clearInterval(this.poll_interval)
-				delete this.poll_interval
+		if (this.authStage === 'security') {
+			// reply to 'PJLINK 2': 'PJLINK 2 <32 hex digits>' (5.1 step 4)
+			if ((code = data.match(/^PJLINK 2 ([0-9a-f]{32})$/i))) {
+				const projectorRandom = Buffer.from(code[1], 'hex')
+				const controllerRandom = crypto.randomBytes(16)
+				const xored = Buffer.alloc(16)
+				for (let i = 0; i < 16; i++) {
+					xored[i] = projectorRandom[i] ^ controllerRandom[i]
+				}
+				this.passwordstring = sha256Auth(controllerRandom.toString('hex'), xored.toString('hex'), this.password())
+				this.log('debug', 'Projector supports SHA256 authentication')
+				this.authenticated()
+			} else {
+				this.fallbackToMd5(`unexpected reply to the PJLINK 2 security query: ${data}`)
 			}
-			await this.poll()
-			this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 10000
-			this.poll_interval = setInterval(this.poll.bind(this), 50) //ms for poll
-			// })
+			return
 		}
-		if (typeof cb == 'function') {
-			cb()
+
+		if ('PJLINK 0' == line) {
+			this.log('debug', 'Projector does not need password')
+			this.authRequired = false
+			this.passwordstring = ''
+			this.authenticated()
+		} else if ((code = data.match(/^PJLINK 1 (\S+)/i))) {
+			this.authRequired = true
+			if (this.authMode === 'md5') {
+				this.passwordstring = md5Auth(code[1], this.password())
+				this.authenticated()
+			} else {
+				// PJLink 2.10: ask whether the projector supports SHA256 (5.1 step 3)
+				this.authStage = 'security'
+				this.awaitingSince = Date.now()
+				try {
+					await this.socket?.sendAsync('PJLINK 2\r')
+				} catch (error) {
+					this.fallbackToMd5(`could not send the PJLINK 2 security query: ${error.message}`)
+				}
+			}
 		}
+	}
+
+	password() {
+		return this.config.password ?? ''
+	}
+
+	/**
+	 * The projector does not support the PJLink 2.10 security query. Per spec 5.1 step 5,
+	 * end the session and connect again with the older MD5 procedure.
+	 */
+	fallbackToMd5(reason) {
+		this.log('info', `Using MD5 authentication: ${reason}`)
+		this.authMode = 'md5'
+		this.sha256Refused = true
+		this.init_tcp()
+	}
+
+	authenticated() {
+		this.authStage = 'ready'
+		this.awaitingSince = null
+		this.authOK = true
+		this.badPassword = false
+		// with a password, wait for the projector to accept it (see handleLine)
+		if (!this.authRequired && this.lastStatus != InstanceStatus.Ok + ';Auth') {
+			this.updateStatus(InstanceStatus.Ok, 'Auth OK')
+			this.lastStatus = InstanceStatus.Ok + ';Auth'
+		}
+
+		//Query Projector Class
+		this.sendCmd('%1CLSS ?')
+		if (this.poll_interval) {
+			clearInterval(this.poll_interval)
+			delete this.poll_interval
+		}
+		this.poll()
+		this.pollTime = this.config.pollTime ? this.config.pollTime * 1000 : 10000
+		this.poll_interval = setInterval(this.poll.bind(this), 50) //ms for poll
 	}
 
 	restartSocket(waitTime = 5000) {
@@ -161,34 +278,37 @@ class PJInstance extends InstanceBase {
 		}, waitTime)
 	}
 
-	init_tcp(cb) {
-		let receivebuffer = ''
-		this.passwordstring = ''
-		let args
-		let cmd
-		let err
-		let resp
-		let res
-		let projClass
-
-		if (this.socketTimer) {
-			clearInterval(this.socketTimer)
-			delete this.socketTimer
+	/**
+	 * Close the socket without reporting an error, e.g. when idle.
+	 */
+	closeSocket() {
+		if (this.socket !== undefined) {
+			this.socket.destroy()
+			delete this.socket
 		}
+		this.pjConnected = false
+		this.authOK = false
+		this.authStage = 'greeting'
+		this.inFlight = null
+		this.awaitingSince = null
+	}
+
+	init_tcp() {
+		let receivebuffer = ''
+		// Names from the projector are UTF-8 (4.10, 4.17): decode across chunk boundaries
+		const decoder = new StringDecoder('utf8')
+		this.passwordstring = ''
 
 		if (this.poll_interval) {
 			clearInterval(this.poll_interval)
 			delete this.poll_interval
 		}
 
-		if (this.socket !== undefined) {
-			this.socket.destroy()
-			delete this.socket
-		}
+		this.closeSocket()
+		this.commands = []
+		this.missedReplies = 0
 
 		if (this.config.host) {
-			this.authOK = true
-			this.commands = []
 			const port = this.config.port || 4352
 
 			this.socket = new TCPHelper(this.config.host, port)
@@ -198,23 +318,18 @@ class PJInstance extends InstanceBase {
 					// not really connected, yet
 					return
 				}
-				if (this.lastStatus != InstanceStatus.Error + ';' + err.name) {
-					this.updateStatus(InstanceStatus.Error, 'Network ' + err.message)
-					this.lastStatus = InstanceStatus.Error + ';' + err.name
+				if (this.authStage === 'security') {
+					// session dropped while asking about SHA256 support
+					this.authMode = 'md5'
+					this.sha256Refused = true
+				}
+				if (this.lastStatus != InstanceStatus.ConnectionFailure + ';' + err.name) {
+					this.updateStatus(InstanceStatus.ConnectionFailure, 'Network ' + err.message)
+					this.lastStatus = InstanceStatus.ConnectionFailure + ';' + err.name
 					this.log('error', 'Network ' + err.message)
 				}
-				this.pjConnected = false
-				this.authOK = false
+				this.closeSocket()
 				this.commands = []
-				if (this.socketTimer) {
-					clearInterval(this.socketTimer)
-					delete this.socketTimer
-				}
-
-				if (this.socket !== undefined && this.socket.destroy !== undefined) {
-					this.socket.destroy()
-					delete this.socket
-				}
 				this.restartSocket()
 			})
 
@@ -233,26 +348,24 @@ class PJInstance extends InstanceBase {
 					delete this.restartTimer
 				}
 				this.authOK = false
+				this.authStage = 'greeting'
+				this.awaitingSince = Date.now() // the projector should send its PJLINK greeting
+				this.inFlight = null
 				this.lastQuery = null
 			})
 
 			this.socket.on('end', () => {
-				this.pjConnected = false
-				this.authOK = false
-				if (this.lastStatus != InstanceStatus.Error + ';Disc') {
+				if (this.authStage === 'security') {
+					// session dropped while asking about SHA256 support
+					this.authMode = 'md5'
+					this.sha256Refused = true
+				}
+				if (this.lastStatus != InstanceStatus.Disconnected + ';Disc') {
 					this.log('error', 'Projector Disconnected')
-					this.updateStatus(InstanceStatus.Error, 'Disconnected')
-					this.lastStatus = InstanceStatus.Error + ';Disc'
+					this.updateStatus(InstanceStatus.Disconnected, 'Disconnected')
+					this.lastStatus = InstanceStatus.Disconnected + ';Disc'
 				}
-				// set timer to retry connection in 30 secs
-				if (this.socketTimer) {
-					clearInterval(this.socketTimer)
-					delete this.socketTimer
-				}
-				if (this.socket !== undefined && this.socket.destroy !== undefined) {
-					this.socket.destroy()
-					delete this.socket
-				}
+				this.closeSocket()
 				this.log('debug', 'Disconnected')
 				this.restartSocket()
 			})
@@ -262,7 +375,7 @@ class PJInstance extends InstanceBase {
 				let i = 0,
 					line = '',
 					offset = 0
-				receivebuffer += chunk
+				receivebuffer += decoder.write(chunk)
 
 				// Remove any null characters the projector returns as they break the command matching
 				// thanks Peter Newman for discovering this
@@ -271,378 +384,451 @@ class PJInstance extends InstanceBase {
 				while ((i = receivebuffer.indexOf('\r', offset)) !== -1) {
 					line = receivebuffer.slice(offset, i)
 					offset = i + 1
-					this.socket?.emit('receiveline', line.toString())
+					this.handleLine(line.toString())
 				}
 				receivebuffer = receivebuffer.slice(offset)
 			})
 
-			this.socket.on('receiveline', async (data) => {
-				this.connect_time = Date.now()
-
-				if (this.DebugLevel > 1) {
-					this.log('debug', `PJLINK: < ${stamp()} ${data}`)
-				}
-
-				// auth password setup
-				if (data.match(/^PJLINK*/i)) {
-					this.check_auth(data, cb)
-					return
-				}
-
-				if ((args = data.match(/^(%(\d).+)=ERR(\d)/i))) {
-					let errorText = 'Unknown error'
-					let newState = 'warn'
-					let newStatus = InstanceStatus.UnknownWarning
-					cmd = args[1].toUpperCase()
-					projClass = parseInt(args[2])
-					err = args[3].toUpperCase()
-
-					switch (err) {
-						case '1':
-							if (cmd == '%1LAMP') {
-								errorText = 'Projector reports no lamp, disabling lamp check for Laser'
-								this.projector.isLaser = true
-							} else {
-								if (projClass === this.projector.class) {
-									errorText = 'Undefined command: ' + cmd
-								} else {
-									errorText = 'Command for different Protocol Class: ' + cmd
-									// downgrade to Class 1
-									this.projector.class = 1
-								}
-							}
-							break
-						case '2':
-							errorText = 'Projector reported ' + cmd
-							if (cmd.slice(2) == 'INPT') {
-								errorText += ': No such input'
-							} else {
-								errorText += ': Out of parameter'
-							}
-							break
-						case '3':
-							errorText = 'Projector Busy/Offline'
-							break
-						case '4':
-							errorText = 'Projector/Display failure'
-							newState = 'error'
-							newStatus = InstanceStatus.Error
-							break
-					}
-					if (cmd == '%2INNM' || (this.projector.powerState != '1' && err == '3')) {
-						// ignore. some PJ do not report input names
-					} else {
-						if (this.lastStatus != newStatus + ';' + err) {
-							this.log(newState, errorText)
-							this.updateStatus(newStatus, errorText)
-							this.lastStatus = newStatus + ';' + err
-						}
-						this.log('debug', `PJLINK ERROR: ${errorText}`)
-					}
-				} else if (data.match(/^PJLINK*/i)) {
-					// auth password setup
-					this.check_auth(data, cb)
-					return
-				} else {
-					let cmd = data.slice(0, 6).toUpperCase()
-					let resp = data.slice(7) // leave case alone for labels
-					// PJ returns 'OK' when command is accepted
-					// we need the status response
-					if ('OK' != resp) {
-						switch (cmd) {
-							case '%1CLSS':
-								this.projector.class = resp
-								this.setVariableValues({ projectorClass: resp })
-								await this.getProjectorDetails()
-								break
-							case '%1NAME':
-								this.projector.name = resp
-								this.setVariableValues({ projectorName: resp })
-								break
-							case '%1INF1':
-								this.projector.make = resp
-								this.setVariableValues({ projectorMake: resp })
-								break
-							case '%1INF2':
-								this.projector.model = resp
-								this.setVariableValues({ projectorModel: resp })
-								break
-							case '%1INFO':
-								this.projector.other = resp
-								this.setVariableValues({ projectorOther: resp })
-								break
-							case '%2RLMP':
-								this.projector.lampReplacement = resp
-								this.setVariableValues({ lampReplacement: resp })
-								break
-							case '%2RFIL':
-								this.projector.filterReplacement = resp
-								this.setVariableValues({ filterReplacement: resp })
-								break
-							case '%1INST':
-								this.projector.availInputs = resp.split(' ')
-								// class 1 does not report names
-								// so re-build a generic input list for this PJ
-								let classCount = new Array(Object.keys(CONFIG.INPUT_CLASS).length).fill(0)
-								this.projector.inputNames.length = 0
-								for (let p of this.projector.availInputs) {
-									let classNum = p[0]
-									let inClass = CONFIG.INPUT_CLASS[classNum]
-									classCount[classNum] += 1
-									this.projector.inputNames.push({
-										id: p,
-										label: `${inClass}-${classCount[classNum]} (${p})`,
-									})
-								}
-								this.needInputs = false
-								// got full list of input names from PJ, update dynamic content
-								this.updateDynamicContent() // Update all dynamic content
-								break
-							case '%2INST':
-								this.needInputs = false
-								this.projector.availInputs = resp.split(' ')
-								// get input names from PJ
-								this.getInputName(this.projector.availInputs)
-								break
-							case '%2INNM':
-								if (this.projector.inputNames.length > this.haveNames) {
-									let idx = this.projector.inputNames.findIndex((o) => o.label === null)
-									let num = this.projector.inputNames[idx].id
-									this.projector.inputNames[idx].label = `${resp} (${num})`
-									this.haveNames += 1
-									// got full list of input names from PJ, update dynamic content
-									if (this.projector.inputNames.length == this.haveNames) {
-										this.updateDynamicContent() // Update all dynamic content
-									}
-								}
-								break
-							case '%1POWR':
-								let powerTransition = this.projector.powerState + resp
-								this.projector.powerState = resp
-								this.setVariableValues({ powerState: CONFIG.POWER_STATE[resp] })
-								this.checkFeedbacks('powerState')
-								// reset warning (if any)
-								if (resp == '1' && this.lastStatus != InstanceStatus.Ok + ';Auth') {
-									this.updateStatus(InstanceStatus.Ok, 'Auth OK')
-									this.lastStatus = InstanceStatus.Ok + ';Auth'
-									this.badPassword = false
-								} else if (resp == '0' && this.lastStatus != InstanceStatus.Ok + ';Off') {
-									this.updateStatus(InstanceStatus.Ok, 'PJ Standby')
-									this.lastStatus = InstanceStatus.Ok + ';Off'
-								} else if (resp == '2' && this.lastStatus != InstanceStatus.Ok + ';Cool') {
-									this.updateStatus(InstanceStatus.Ok, 'PJ Cooling')
-									this.lastStatus = InstanceStatus.Ok + ';Cool'
-								} else if (resp == '3' && this.lastStatus != InstanceStatus.Ok + ';Warm') {
-									this.updateStatus(InstanceStatus.Ok, 'PJ Warmup')
-									this.lastStatus = InstanceStatus.Ok + ';Warm'
-								}
-								// PJ went from off/warm to powered on, initial Query Mute Status and input
-								if (['01', '31'].includes(powerTransition)) {
-									await this.sendCmd('%1AVMT ?')
-									await this.sendCmd(`%${this.projector.class}INPT ?`)
-								}
-								break
-							case '%1INPT':
-							case '%2INPT':
-								let iName = this.projector.inputNames.find((o) => o.id == resp)?.label
-								if (!iName) {
-									iName = CONFIG.INPUT_CLASS[resp[0]] + ' (' + resp + ')'
-									this.projector.inputNames.push({ id: resp, label: iName })
-								}
-								if (resp != this.projector.inputNum) {
-									this.projector.inputNum = resp
-									this.setVariableValues({ projectorInput: iName })
-									this.checkFeedbacks('projectorInput')
-									// only check input res when input changes
-									if (cmd[1] == '2') {
-										this.sendCmd('%2IRES ?')
-									}
-								}
-								break
-							case '%1LAMP':
-								let stat = resp.split(' ')
-								for (let i = 0; i < stat.length; i += 2) {
-									let thisLamp = Math.floor(i / 2)
-									let lampHours = stat[i]
-									let onState = stat[i + 1] == '1' ? 'On' : 'Off'
-									this.projector.lamps[thisLamp] = { lamp: thisLamp, hours: lampHours, on: onState }
-									this.setVariableValues({
-										[`lamp${thisLamp + 1}Hrs`]: lampHours,
-										[`lamp${thisLamp + 1}On`]: onState,
-									})
-								}
-								// fill table for unused lamps
-								for (let i = stat.length; i < 16; i += 2) {
-									let thisLamp = Math.floor(i / 2)
-									this.projector.lamps[thisLamp] = { lamp: thisLamp, hours: 0, on: 'Off' }
-									this.setVariableValues({
-										[`lamp${thisLamp + 1}Hrs`]: '',
-										[`lamp${thisLamp + 1}On`]: 'N/A',
-									})
-								}
-								this.checkFeedbacks('lampHour', 'lampState')
-								break
-							case '%2IRES':
-								res = resp.split('x')
-								this.projector.inputHorzRes = res[0]
-								this.projector.inputVertRes = res[1]
-								this.setVariableValues({
-									inputHorzRes: res[0],
-									inputVertRes: res[1],
-								})
-								break
-							case '%2RRES':
-								res = resp.split('x')
-								this.projector.recHorzRes = res[0]
-								this.projector.recVertRes = res[1]
-								this.setVariableValues({
-									recHorzRes: res[0],
-									recVertRes: res[1],
-								})
-								break
-							case '%1ERST':
-								const errs = resp.split('')
-								this.projector.errorFan = errs[0]
-								this.projector.errorLamp = errs[1]
-								this.projector.errorTemp = errs[2]
-								this.projector.errorCover = errs[3]
-								this.projector.errorFilter = errs[4]
-								this.projector.errorOther = errs[5]
-								this.setVariableValues({
-									errorFan: CONFIG.ERROR_STATE[errs[0]],
-									errorLamp: CONFIG.ERROR_STATE[errs[1]],
-									errorTemp: CONFIG.ERROR_STATE[errs[2]],
-									errorCover: CONFIG.ERROR_STATE[errs[3]],
-									errorFilter: CONFIG.ERROR_STATE[errs[4]],
-									errorOther: CONFIG.ERROR_STATE[errs[5]],
-								})
-								this.checkFeedbacks('errors')
-								break
-							case '%1AVMT':
-								this.projector.muteState = resp
-								let tmp = CONFIG.MUTE_ITEM[resp[0]]
-								tmp = tmp + ' ' + CONFIG.ON_OFF_STATE[resp[1]]
-								this.setVariableValues({ muteState: tmp })
-								this.checkFeedbacks('muteState')
-								break
-							case '%2FREZ':
-								this.projector.freezeState = resp
-								this.setVariableValues({ freezeState: CONFIG.ON_OFF_STATE[resp] })
-								this.checkFeedbacks('freezeState')
-								break
-							case '%2SNUM':
-								this.projector.serialNumber = resp
-								this.setVariableValues({ serialNumber: resp })
-								break
-							case '%2SVER':
-								this.projector.softwareVer = resp
-								this.setVariableValues({ softwareVer: resp })
-								break
-							case '%2FILT':
-								this.projector.filterUsageTime = resp
-								this.setVariableValues({ filterUsageTime: resp })
-								break
-						}
-					}
-				}
-
-				if (this.lastCmd != null && this.lastCmd != splitCmd(data)) {
-					this.log('debug', `Response mismatch, expected ${this.lastCmd}`)
-				} else {
-					this.lastCmd = null
-				}
-
-				if (this.commands.length > 0) {
-					let nextCmd = this.commands.shift()
-					if (this.DebugLevel >= 1) {
-						this.log('debug', `PJLINK: >> ${nextCmd}`)
-					}
-					this.lastCmd = splitCmd(nextCmd)
-					await this.socket?.send(this.passwordstring + nextCmd + '\r')
-				} else {
-					if (this.socketTimer) {
-						clearInterval(this.socketTimer)
-						delete this.socketTimer
-					}
-
-					this.socketTimer = setInterval(async () => {
-						// socket isn't connected, abort
-						if (this.socket === undefined || !this.socket?.isConnected) {
-							return
-						}
-						if (this.lastCmd == null && this.commands.length > 0) {
-							let cmd = this.commands.shift()
-							this.connect_time = Date.now()
-							this.lastCmd = splitCmd(cmd)
-							await this.socket.send(this.passwordstring + cmd + '\r')
-							clearInterval(this.socketTimer)
-							delete this.socketTimer
-						} else {
-							this.lastCmd = null
-						}
-
-						// istnv: an old version of the documentation stated 4 seconds.
-						//		Reading through version 1.04 and version 2.00,
-						//		idle time is 30 seconds
-						// Per documentation: 'Must disconnect after 30 seconds if no commands pending'
-
-						if (Date.now() - this.connect_time > 30000) {
-							if (this.socketTimer) {
-								clearInterval(this.socketTimer)
-								delete this.socketTimer
-							}
-							if (this.socket !== undefined && this.socket.destroy !== undefined) {
-								this.socket.destroy()
-							}
-
-							delete this.socket
-							this.pjConnected = false
-							this.authOK = true
-							this.badPassword = false
-
-							this.log('debug', 'disconnecting per protocol definition :(')
-						}
-					}, 100)
-				}
-			})
-
-			this.socket.connect()
+			// TCPHelper connects by itself once these handlers are installed. Calling connect()
+			// here as well made it connect a second time, which fails with EISCONN when the
+			// first connection is already up.
 		}
 	}
 
-	async sendCmd(cmd) {
-		let sent = false
-		let cued = this.commands.length
+	async handleLine(data) {
+		let args
 
+		this.connect_time = Date.now()
+
+		if (this.DebugLevel > 1) {
+			this.log('debug', `PJLINK: < ${stamp()} ${data}`)
+		}
+
+		// auth password setup
+		if (data.match(/^PJLINK/i)) {
+			await this.check_auth(data)
+			return
+		}
+
+		if (this.authStage === 'security') {
+			// anything but 'PJLINK 2 <random>' means no SHA256 support
+			this.fallbackToMd5(`unexpected reply to the PJLINK 2 security query: ${data}`)
+			return
+		}
+
+		if (this.authRequired && !this.passwordAccepted) {
+			// any reply but PJLINK ERRA means the projector accepted the digest (5.2)
+			this.passwordAccepted = true
+			this.authFailures = 0
+			this.authErrorLogged = false
+			if (this.lastStatus != InstanceStatus.Ok + ';Auth') {
+				this.updateStatus(InstanceStatus.Ok, 'Auth OK')
+				this.lastStatus = InstanceStatus.Ok + ';Auth'
+			}
+		}
+
+		if ((args = data.match(/^(%\d\w{4})=ERR([1-4])$/i))) {
+			this.handleError(args[1].toUpperCase(), args[2])
+		} else {
+			let cmd = data.slice(0, 6).toUpperCase()
+			let resp = data.slice(7) // leave case alone for labels
+			// PJ returns 'OK' when command is accepted
+			// we need the status response
+			if ('OK' != resp) {
+				await this.handleResponse(cmd, resp)
+			}
+		}
+
+		// One command at a time: the next one goes out once this reply is in (5.3)
+		const key = splitCmd(data).toUpperCase()
+		if (this.inFlight) {
+			if (this.inFlight.key == key) {
+				this.inFlight = null
+				this.missedReplies = 0
+			} else {
+				this.log('debug', `Response mismatch, expected ${this.inFlight.key}, got ${key}`)
+			}
+		}
+		this.pumpQueue()
+	}
+
+	handleError(cmd, err) {
+		let errorText = 'Unknown error'
+		let newState = 'warn'
+		let newStatus = InstanceStatus.UnknownWarning
+
+		// INNM names one input: when the projector has no name for it, use a generic one
+		if (cmd == '%2INNM') {
+			const num = this.inFlightInput()
+			this.setInputName(num, genericInputLabel(num))
+			this.log('debug', `PJLINK ERROR: no name for input ${num} (ERR${err})`)
+			return
+		}
+
+		switch (err) {
+			case '1':
+				if (cmd == '%1LAMP') {
+					errorText = 'Projector reports no lamp, disabling lamp check for Laser'
+					this.projector.isLaser = true
+				} else {
+					// ERR1 is 'undefined command', and for FILT, SVOL and FREZ also 'not supported'
+					// (2.3, 2.4, 4.20, 4.23, 4.25). Stop asking for it, but keep the projector's class.
+					errorText = 'Projector does not support ' + cmd
+					this.unsupported.add(cmd)
+					newState = 'info'
+					newStatus = null
+				}
+				break
+			case '2':
+				errorText = 'Projector reported ' + cmd
+				if (cmd.slice(2) == 'INPT') {
+					errorText += ': No such input'
+				} else {
+					errorText += ': Out of parameter'
+				}
+				break
+			case '3':
+				// 'Unavailable time': standby, warming up, switching input (2.4, 6). Not a fault.
+				this.log('debug', `PJLINK: ${cmd} unavailable right now (ERR3)`)
+				return
+			case '4':
+				errorText = 'Projector/Display failure'
+				newState = 'error'
+				newStatus = InstanceStatus.UnknownError
+				break
+		}
+		if (newStatus === null) {
+			this.log(newState, errorText)
+		} else if (this.lastStatus != newStatus + ';' + err) {
+			this.log(newState, errorText)
+			this.updateStatus(newStatus, errorText)
+			this.lastStatus = newStatus + ';' + err
+		}
+		this.log('debug', `PJLINK ERROR: ${errorText}`)
+	}
+
+	async handleResponse(cmd, resp) {
+		let res
+		switch (cmd) {
+			case '%1CLSS':
+				this.projector.class = resp
+				this.setVariableValues({ projectorClass: resp })
+				if (resp === '2' && this.authRequired && this.authMode === 'md5' && !this.sha256Refused) {
+					// a class 2 projector may support PJLink 2.10 SHA256: ask on a new connection
+					this.log('info', 'Class 2 projector: connecting again to try SHA256 authentication')
+					this.authMode = 'sha256'
+					this.init_tcp()
+					break
+				}
+				await this.getProjectorDetails()
+				break
+			case '%1NAME':
+				this.projector.name = resp
+				this.setVariableValues({ projectorName: resp })
+				break
+			case '%1INF1':
+				this.projector.make = resp
+				this.setVariableValues({ projectorMake: resp })
+				break
+			case '%1INF2':
+				this.projector.model = resp
+				this.setVariableValues({ projectorModel: resp })
+				break
+			case '%1INFO':
+				this.projector.other = resp
+				this.setVariableValues({ projectorOther: resp })
+				break
+			case '%2RLMP':
+				this.projector.lampReplacement = resp
+				this.setVariableValues({ lampReplacement: resp })
+				break
+			case '%2RFIL':
+				this.projector.filterReplacement = resp
+				this.setVariableValues({ filterReplacement: resp })
+				break
+			case '%1INST': {
+				this.projector.availInputs = resp.split(' ')
+				// class 1 does not report names
+				// so re-build a generic input list for this PJ
+				let classCount = {}
+				this.projector.inputNames.length = 0
+				for (let p of this.projector.availInputs) {
+					let classNum = p[0]
+					let inClass = CONFIG.INPUT_CLASS[classNum]
+					classCount[classNum] = (classCount[classNum] ?? 0) + 1
+					this.projector.inputNames.push({
+						id: p,
+						label: `${inClass}-${classCount[classNum]} (${p})`,
+					})
+				}
+				this.needInputs = false
+				// got full list of input names from PJ, update dynamic content
+				this.updateDynamicContent() // Update all dynamic content
+				break
+			}
+			case '%2INST':
+				this.needInputs = false
+				this.projector.availInputs = resp.split(' ')
+				// get input names from PJ
+				this.getInputName(this.projector.availInputs)
+				break
+			case '%2INNM':
+				// the reply does not repeat the input number: take it from the query (4.17)
+				this.setInputName(this.inFlightInput(), `${resp} (${this.inFlightInput()})`)
+				break
+			case '%1POWR': {
+				let powerTransition = this.projector.powerState + resp
+				this.projector.powerState = resp
+				this.setVariableValues({ powerState: CONFIG.POWER_STATE[resp] })
+				this.checkFeedbacks('powerState')
+				// reset warning (if any)
+				if (resp == '1' && this.lastStatus != InstanceStatus.Ok + ';Auth') {
+					this.updateStatus(InstanceStatus.Ok, 'Auth OK')
+					this.lastStatus = InstanceStatus.Ok + ';Auth'
+					this.badPassword = false
+				} else if (resp == '0' && this.lastStatus != InstanceStatus.Ok + ';Off') {
+					this.updateStatus(InstanceStatus.Ok, 'PJ Standby')
+					this.lastStatus = InstanceStatus.Ok + ';Off'
+				} else if (resp == '2' && this.lastStatus != InstanceStatus.Ok + ';Cool') {
+					this.updateStatus(InstanceStatus.Ok, 'PJ Cooling')
+					this.lastStatus = InstanceStatus.Ok + ';Cool'
+				} else if (resp == '3' && this.lastStatus != InstanceStatus.Ok + ';Warm') {
+					this.updateStatus(InstanceStatus.Ok, 'PJ Warmup')
+					this.lastStatus = InstanceStatus.Ok + ';Warm'
+				}
+				// PJ went from off/warm to powered on, initial Query Mute Status and input
+				if (['01', '31'].includes(powerTransition)) {
+					this.sendCmd('%1AVMT ?')
+					this.sendCmd(`%${this.inputClass()}INPT ?`)
+				}
+				break
+			}
+			case '%1INPT':
+			case '%2INPT': {
+				const known = this.projector.inputNames.find((o) => o.id == resp)
+				// a known input whose name is still being fetched has no label yet
+				let iName = known?.label ?? genericInputLabel(resp)
+				if (!known) {
+					this.projector.inputNames.push({ id: resp, label: iName })
+				}
+				if (resp != this.projector.inputNum) {
+					this.projector.inputNum = resp
+					this.setVariableValues({ projectorInput: iName })
+					this.checkFeedbacks('projectorInput')
+					// only check input res when input changes
+					if (this.projector.class === '2' && !this.unsupported.has('%2IRES')) {
+						this.sendCmd('%2IRES ?')
+					}
+				}
+				break
+			}
+			case '%1LAMP': {
+				let stat = resp.split(' ')
+				for (let i = 0; i < stat.length; i += 2) {
+					let thisLamp = Math.floor(i / 2)
+					let lampHours = stat[i]
+					let onState = stat[i + 1] == '1' ? 'On' : 'Off'
+					this.projector.lamps[thisLamp] = { lamp: thisLamp + 1, hours: lampHours, on: onState }
+					this.setVariableValues({
+						[`lamp${thisLamp + 1}Hrs`]: lampHours,
+						[`lamp${thisLamp + 1}On`]: onState,
+					})
+				}
+				// fill table for unused lamps
+				for (let i = stat.length; i < 16; i += 2) {
+					let thisLamp = Math.floor(i / 2)
+					this.projector.lamps[thisLamp] = { lamp: thisLamp + 1, hours: 0, on: 'Off' }
+					this.setVariableValues({
+						[`lamp${thisLamp + 1}Hrs`]: '',
+						[`lamp${thisLamp + 1}On`]: 'N/A',
+					})
+				}
+				this.checkFeedbacks('lampHour', 'lampState')
+				break
+			}
+			case '%2IRES':
+				res = parseResolution(resp)
+				this.projector.inputHorzRes = res[0]
+				this.projector.inputVertRes = res[1]
+				this.setVariableValues({
+					inputHorzRes: res[0],
+					inputVertRes: res[1],
+				})
+				break
+			case '%2RRES':
+				res = parseResolution(resp)
+				this.projector.recHorzRes = res[0]
+				this.projector.recVertRes = res[1]
+				this.setVariableValues({
+					recHorzRes: res[0],
+					recVertRes: res[1],
+				})
+				break
+			case '%1ERST': {
+				const errs = resp.split('')
+				this.projector.errorFan = errs[0]
+				this.projector.errorLamp = errs[1]
+				this.projector.errorTemp = errs[2]
+				this.projector.errorCover = errs[3]
+				this.projector.errorFilter = errs[4]
+				this.projector.errorOther = errs[5]
+				this.setVariableValues({
+					errorFan: CONFIG.ERROR_STATE[errs[0]],
+					errorLamp: CONFIG.ERROR_STATE[errs[1]],
+					errorTemp: CONFIG.ERROR_STATE[errs[2]],
+					errorCover: CONFIG.ERROR_STATE[errs[3]],
+					errorFilter: CONFIG.ERROR_STATE[errs[4]],
+					errorOther: CONFIG.ERROR_STATE[errs[5]],
+				})
+				this.checkFeedbacks('errors')
+				break
+			}
+			case '%1AVMT': {
+				this.projector.muteState = resp
+				let tmp = CONFIG.MUTE_ITEM[resp[0]]
+				tmp = tmp + ' ' + CONFIG.ON_OFF_STATE[resp[1]]
+				this.setVariableValues({ muteState: tmp })
+				this.checkFeedbacks('muteState')
+				break
+			}
+			case '%2FREZ':
+				this.projector.freezeState = resp
+				this.setVariableValues({ freezeState: CONFIG.ON_OFF_STATE[resp] })
+				this.checkFeedbacks('freezeState')
+				break
+			case '%2SNUM':
+				this.projector.serialNumber = resp
+				this.setVariableValues({ serialNumber: resp })
+				break
+			case '%2SVER':
+				this.projector.softwareVer = resp
+				this.setVariableValues({ softwareVer: resp })
+				break
+			case '%2FILT':
+				this.projector.filterUsageTime = resp
+				this.setVariableValues({ filterUsageTime: resp })
+				break
+		}
+	}
+
+	/**
+	 * Every 250 ms: time out a missing reply or greeting, and close an idle connection.
+	 */
+	housekeeping() {
+		const now = Date.now()
+		if (this.socket === undefined || !this.pjConnected) {
+			return
+		}
+
+		if (this.authStage !== 'ready' && this.awaitingSince && now - this.awaitingSince > REPLY_TIMEOUT_MS) {
+			if (this.authStage === 'security') {
+				this.fallbackToMd5('no reply to the PJLINK 2 security query')
+			} else {
+				this.reconnect('No PJLINK greeting from the projector')
+			}
+			return
+		}
+
+		if (this.inFlight && now - this.inFlight.sentAt > REPLY_TIMEOUT_MS) {
+			// The projector replies within 2 s (6), and not at all to a malformed command.
+			// Give up on this one; if replies keep missing, the connection is dead.
+			this.missedReplies += 1
+			this.log('debug', `No reply to ${this.inFlight.cmd}`)
+			this.inFlight = null
+			if (this.missedReplies >= MAX_MISSED_REPLIES) {
+				this.reconnect('No response from the projector')
+				return
+			}
+			this.pumpQueue()
+			return
+		}
+
+		// The projector drops the connection 30 s after its last reply (5.4, 6).
+		// Close it first when there is nothing to send.
+		if (!this.inFlight && this.commands.length == 0 && now - this.connect_time > IDLE_DISCONNECT_MS) {
+			this.closeSocket()
+			this.log('debug', 'disconnecting while idle, before the projector times out')
+		}
+	}
+
+	reconnect(reason) {
+		this.log('warn', `${reason}, reconnecting`)
+		this.updateStatus(InstanceStatus.ConnectionFailure, `${reason}, reconnecting`)
+		this.lastStatus = InstanceStatus.ConnectionFailure + ';Timeout'
+		this.init_tcp()
+	}
+
+	/**
+	 * Send the next queued command, if none is waiting for its reply.
+	 */
+	async pumpQueue() {
+		if (this.inFlight || this.commands.length == 0) {
+			return
+		}
+		if (this.socket === undefined || !this.socket.isConnected || this.authStage !== 'ready') {
+			return
+		}
+		const cmd = this.commands.shift()
+		this.inFlight = { cmd, key: splitCmd(cmd).toUpperCase(), sentAt: Date.now() }
+		this.connect_time = Date.now()
 		if (this.DebugLevel >= 1) {
 			this.log('debug', `PJLINK: >> ${stamp()} ${cmd}`)
 		}
-		if (this.DebugLevel >= 2) {
-			if (cued > 0) {
-				this.log('debug', `this.commands is ${this.commands}`)
+		try {
+			if (!(await this.socket.sendAsync(this.passwordstring + cmd + '\r'))) {
+				// not connected after all: keep it for the next connection
+				this.inFlight = null
+				this.commands.unshift(cmd)
+			} else {
+				// Send the digest only with the first command on a connection. Later commands
+				// may omit it (5.3), and some projectors, including JBMIA's PJLinkTEST4CNT,
+				// accept it only once and answer a repeated digest with a bare CR.
+				this.passwordstring = ''
 			}
+		} catch (error) {
+			this.log('debug', `Could not send ${cmd}: ${error.message}`)
+			this.inFlight = null
+			this.commands.unshift(cmd)
 		}
+	}
 
-		if (this.badPassword) {
+	sendCmd(cmd) {
+		if (this.badPassword || this.socket === undefined) {
 			return
-		} else if (!this.authOK) {
-			return
-		} else if (this.lastCmd == null && cued == 0 && this.pjConnected) {
-			// no outstanding commands, send immediately
-			try {
-				await this.socket.send(this.passwordstring + cmd + '\r')
-				sent = true
-				this.lastCmd = splitCmd(cmd)
-			} catch (error) {
-				// connected but not ready :/
-				if (error.code == 'EPIPE') {
-					sent = false
-				}
-			}
 		}
-
-		if (!sent && !this.commands.includes(cmd)) {
+		if (this.DebugLevel >= 2 && this.commands.length > 0) {
+			this.log('debug', `this.commands is ${this.commands}`)
+		}
+		if (!this.commands.includes(cmd) && this.inFlight?.cmd !== cmd) {
 			this.commands.push(cmd)
+		}
+		this.pumpQueue()
+	}
+
+	/**
+	 * The class to use for INPT and INST: 2 on a class 2 projector, unless it refused the class 2 command
+	 */
+	inputClass() {
+		return this.projector.class === '2' && !this.unsupported.has('%2INPT') ? '2' : '1'
+	}
+
+	/**
+	 * The input number of the INNM query waiting for its reply
+	 */
+	inFlightInput() {
+		return this.inFlight?.cmd.match(/^%2INNM \?(\w+)/i)?.[1]
+	}
+
+	setInputName(num, label) {
+		const input = this.projector.inputNames.find((o) => o.id == num && o.label === null)
+		if (!input) {
+			return
+		}
+		input.label = label
+		this.haveNames += 1
+		// got full list of input names from PJ, update dynamic content
+		if (this.projector.inputNames.every((o) => o.label !== null)) {
+			this.updateDynamicContent() // Update all dynamic content
 		}
 	}
 
@@ -663,6 +849,7 @@ class PJInstance extends InstanceBase {
 				type: 'textinput',
 				id: 'password',
 				label: 'PJLink password (empty for none)',
+				tooltip: 'Up to 32 letters and digits',
 				width: 6,
 			},
 			{
@@ -670,6 +857,8 @@ class PJInstance extends InstanceBase {
 				id: 'pollTime',
 				label: 'Enter polling time in seconds',
 				default: 5,
+				min: 1,
+				max: 3600,
 			},
 			{
 				type: 'checkbox',
@@ -719,7 +908,7 @@ class PJInstance extends InstanceBase {
 						label: 'Select Mute',
 						id: 'item',
 						default: '3',
-						choices: ar2obj(CONFIG.MUTE_ITEM),
+						choices: ar2obj(CONFIG.MUTE_ITEM).filter((c) => c.id != '0'),
 					},
 					{
 						type: 'dropdown',
@@ -749,16 +938,18 @@ class PJInstance extends InstanceBase {
 						type: 'dropdown',
 						label: 'Select input',
 						id: 'inputNum',
-						//default: this.projector.inputNames[0],
+						default: this.projector.inputNames[0]?.id ?? '31',
 						choices: this.projector.inputNames,
 					},
 				],
 			},
 			volumeUp: {
 				name: 'Speaker Volume - Increase by 1 (Class 2 only)',
+				options: [],
 			},
 			volumeDown: {
 				name: 'Speaker Volume - Decrease by 1 (Class 2 only)',
+				options: [],
 			},
 		}
 		for (let cmd in actions) {
@@ -784,15 +975,17 @@ class PJInstance extends InstanceBase {
 		const backgroundColorDefault = colorBlack
 		const backgroundColorAlternative = colorYellow
 
-		let presets = []
+		const presets = {}
+		const inputPresetIds = []
+		const mutePresetIds = []
 
 		for (const input of this.projector.inputNames.sort(function (a, b) {
 			return a.label.localeCompare(b.label)
 		})) {
+			inputPresetIds.push(`input_${input.id}`)
 			presets[`input_${input.id}`] = {
-				category: `Inputs`,
 				name: `Input ${input.label}`,
-				type: 'button',
+				type: 'simple',
 				style: {
 					text: `${input.label}`,
 					color: foregroundColorDefault,
@@ -801,7 +994,7 @@ class PJInstance extends InstanceBase {
 				feedbacks: [
 					{
 						feedbackId: 'projectorInput',
-						defaultStyle: {
+						style: {
 							color: foregroundColorAlternative,
 							bgcolor: backgroundColorAlternative,
 						},
@@ -823,10 +1016,10 @@ class PJInstance extends InstanceBase {
 		}
 
 		for (const mute of ar2obj(CONFIG.MUTE_ITEM)) {
+			mutePresetIds.push(`mute_${mute.id}`)
 			presets[`mute_${mute.id}`] = {
-				category: `A/V Mute`,
 				name: `${mute.label}`,
-				type: 'button',
+				type: 'simple',
 				style: {
 					text: `${mute.label}`,
 					color: foregroundColorDefault,
@@ -835,7 +1028,7 @@ class PJInstance extends InstanceBase {
 				feedbacks: [
 					{
 						feedbackId: 'muteState',
-						defaultStyle: {
+						style: {
 							color: foregroundColorAlternative,
 							bgcolor: backgroundColorAlternative,
 						},
@@ -847,7 +1040,8 @@ class PJInstance extends InstanceBase {
 						down: [
 							{
 								actionId: 'muteState',
-								options: { item: mute.id, opt: 1 },
+								// AVMT has no 'not muted' item: unmute audio and video (30) instead (spec 4.5)
+								options: mute.id == '0' ? { item: '3', opt: '0' } : { item: mute.id, opt: '1' },
 							},
 						],
 						up: [],
@@ -855,7 +1049,11 @@ class PJInstance extends InstanceBase {
 				],
 			}
 		}
-		this.setPresetDefinitions(presets)
+		const structure = [
+			{ id: 'inputs', name: 'Inputs', definitions: inputPresetIds },
+			{ id: 'av_mute', name: 'A/V Mute', definitions: mutePresetIds },
+		]
+		this.setPresetDefinitions(structure, presets)
 	}
 
 	doAction(action) {
@@ -874,24 +1072,34 @@ class PJInstance extends InstanceBase {
 				}
 				break
 
-			case 'muteState':
+			case 'muteState': {
+				let item = String(opt.item)
+				let state = String(opt.opt)
+				// AVMT takes 10, 11, 20, 21, 30 and 31 (spec 4.5). Buttons saved with
+				// 'Not Muted' (item 0): 'on' means unmute everything, 'off' mutes everything.
+				if (item == '0') {
+					item = '3'
+					state = { 0: '1', 1: '0', 2: '2' }[state] ?? state
+				}
 				cmd = '%1AVMT '
 				// toggle
-				if ('2' == opt.opt) {
-					var was = opt.item & (this.projector.muteState[0] * this.projector.muteState[1])
-					cmd += opt.item + (was == 0 ? '1' : '0')
+				if ('2' == state) {
+					var was = item & (this.projector.muteState[0] * this.projector.muteState[1])
+					cmd += item + (was == 0 ? '1' : '0')
 				} else {
 					// simple on/off
-					cmd += opt.item + opt.opt
+					cmd += item + state
 				}
 				break
+			}
 
 			case 'freezeState':
 				cmd = '%2FREZ ' + setToggle(this.projector.freezeState, opt.opt)
 				break
 
 			case 'inputToggle':
-				cmd = '%1INPT ' + opt.inputNum
+				// class 2 inputs such as 3A or 6x need %2INPT (spec 4.3)
+				cmd = `%${this.inputClass()}INPT ` + opt.inputNum
 				break
 			case 'volumeUp':
 				cmd = '%2SVOL 1'
@@ -913,216 +1121,58 @@ class PJInstance extends InstanceBase {
 			}
 
 			this.sendCmd(cmd)
-			// follow up with a status update
-
-			this.sendCmd(cmd.slice(0, 7) + '?')
+			// follow up with a status update (SVOL has no query, spec 4.23)
+			if (!cmd.startsWith('%2SVOL')) {
+				this.sendCmd(cmd.slice(0, 7) + '?')
+			}
 		}
 
 		// log('debug','action():', action);
 	}
 
 	init_variables(rebuild = false) {
-		var variables = []
-
-		variables.push({
-			name: 'Projector Class',
-			variableId: 'projectorClass',
-		})
-
-		variables.push({
-			name: 'Projector Name',
-			variableId: 'projectorName',
-		})
-
-		variables.push({
-			name: 'Projector Manufacturer',
-			variableId: 'projectorMake',
-		})
-
-		variables.push({
-			name: 'Projector Product Name',
-			variableId: 'projectorModel',
-		})
-
-		variables.push({
-			name: 'Projector Other Info',
-			variableId: 'projectorOther',
-		})
-
-		variables.push({
-			name: 'Error Status - Fan',
-			variableId: 'errorFan',
-		})
-
-		variables.push({
-			name: 'Error Status - Lamp',
-			variableId: 'errorLamp',
-		})
-
-		variables.push({
-			name: 'Error Status - Temp',
-			variableId: 'errorTemp',
-		})
-
-		variables.push({
-			name: 'Error Status - Cover',
-			variableId: 'errorCover',
-		})
-
-		variables.push({
-			name: 'Error Status - Filter',
-			variableId: 'errorFilter',
-		})
-
-		variables.push({
-			name: 'Error Status - Other',
-			variableId: 'errorOther',
-		})
-
-		variables.push({
-			name: 'Freeze Status',
-			variableId: 'freezeState',
-		})
-
-		variables.push({
-			name: 'Input Horizontal Resolution',
-			variableId: 'inputHorzRes',
-		})
-
-		variables.push({
-			name: 'Recommended Vertical Resolution',
-			variableId: 'recVertRes',
-		})
-
-		variables.push({
-			name: 'Recommended Horizontal Resolution',
-			variableId: 'recHorzRes',
-		})
-
-		variables.push({
-			name: 'Input Vertical Resolution',
-			variableId: 'inputVertRes',
-		})
-
-		variables.push({
-			name: 'Lamp 1 Hours',
-			variableId: 'lamp1Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 2 Hours',
-			variableId: 'lamp2Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 3 Hours',
-			variableId: 'lamp3Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 4 Hours',
-			variableId: 'lamp4Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 5 Hours',
-			variableId: 'lamp5Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 6 Hours',
-			variableId: 'lamp6Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 7 Hours',
-			variableId: 'lamp7Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 8 Hours',
-			variableId: 'lamp8Hrs',
-		})
-
-		variables.push({
-			name: 'Lamp 1 On',
-			variableId: 'lamp1On',
-		})
-
-		variables.push({
-			name: 'Lamp 2 On',
-			variableId: 'lamp2On',
-		})
-
-		variables.push({
-			name: 'Lamp 3 On',
-			variableId: 'lamp3On',
-		})
-
-		variables.push({
-			name: 'Lamp 4 On',
-			variableId: 'lamp4On',
-		})
-
-		variables.push({
-			name: 'Lamp 5 On',
-			variableId: 'lamp5On',
-		})
-
-		variables.push({
-			name: 'Lamp 6 On',
-			variableId: 'lamp6On',
-		})
-
-		variables.push({
-			name: 'Lamp 7 On',
-			variableId: 'lamp7On',
-		})
-
-		variables.push({
-			name: 'Lamp 8 On',
-			variableId: 'lamp8On',
-		})
-
-		variables.push({
-			name: 'Serial Number',
-			variableId: 'serialNumber',
-		})
-
-		variables.push({
-			name: 'Software Version',
-			variableId: 'softwareVer',
-		})
-
-		variables.push({
-			name: 'Filter Usage Time',
-			variableId: 'filterUsageTime',
-		})
-
-		variables.push({
-			name: 'Filter Replacement Model Number',
-			variableId: 'filterReplacement',
-		})
-
-		variables.push({
-			name: 'Lamp Replacement Model Number',
-			variableId: 'lampReplacement',
-		})
-
-		variables.push({
-			name: 'Mute Status',
-			variableId: 'muteState',
-		})
-
-		variables.push({
-			name: 'Projector Power Status',
-			variableId: 'powerState',
-		})
-
-		variables.push({
-			name: 'Projector Input',
-			variableId: 'projectorInput',
-		})
+		const variables = {
+			projectorClass: { name: 'Projector Class' },
+			projectorName: { name: 'Projector Name' },
+			projectorMake: { name: 'Projector Manufacturer' },
+			projectorModel: { name: 'Projector Product Name' },
+			projectorOther: { name: 'Projector Other Info' },
+			errorFan: { name: 'Error Status - Fan' },
+			errorLamp: { name: 'Error Status - Lamp' },
+			errorTemp: { name: 'Error Status - Temp' },
+			errorCover: { name: 'Error Status - Cover' },
+			errorFilter: { name: 'Error Status - Filter' },
+			errorOther: { name: 'Error Status - Other' },
+			freezeState: { name: 'Freeze Status' },
+			inputHorzRes: { name: 'Input Horizontal Resolution' },
+			recVertRes: { name: 'Recommended Vertical Resolution' },
+			recHorzRes: { name: 'Recommended Horizontal Resolution' },
+			inputVertRes: { name: 'Input Vertical Resolution' },
+			lamp1Hrs: { name: 'Lamp 1 Hours' },
+			lamp2Hrs: { name: 'Lamp 2 Hours' },
+			lamp3Hrs: { name: 'Lamp 3 Hours' },
+			lamp4Hrs: { name: 'Lamp 4 Hours' },
+			lamp5Hrs: { name: 'Lamp 5 Hours' },
+			lamp6Hrs: { name: 'Lamp 6 Hours' },
+			lamp7Hrs: { name: 'Lamp 7 Hours' },
+			lamp8Hrs: { name: 'Lamp 8 Hours' },
+			lamp1On: { name: 'Lamp 1 On' },
+			lamp2On: { name: 'Lamp 2 On' },
+			lamp3On: { name: 'Lamp 3 On' },
+			lamp4On: { name: 'Lamp 4 On' },
+			lamp5On: { name: 'Lamp 5 On' },
+			lamp6On: { name: 'Lamp 6 On' },
+			lamp7On: { name: 'Lamp 7 On' },
+			lamp8On: { name: 'Lamp 8 On' },
+			serialNumber: { name: 'Serial Number' },
+			softwareVer: { name: 'Software Version' },
+			filterUsageTime: { name: 'Filter Usage Time' },
+			filterReplacement: { name: 'Filter Replacement Model Number' },
+			lampReplacement: { name: 'Lamp Replacement Model Number' },
+			muteState: { name: 'Mute Status' },
+			powerState: { name: 'Projector Power Status' },
+			projectorInput: { name: 'Projector Input' },
+		}
 
 		this.setVariableDefinitions(variables)
 
@@ -1224,10 +1274,12 @@ class PJInstance extends InstanceBase {
 						id: 'lampHour',
 						default: 10000,
 						min: 0,
+						max: 1000000,
 					},
 				],
 				callback: async (feedback, context) => {
-					return this.projector.lamps[feedback.options.lamp].hours > feedback.options.lampHour
+					const lamp = this.projector.lamps[Number(feedback.options.lamp) - 1]
+					return lamp !== undefined && Number(lamp.hours) > Number(feedback.options.lampHour)
 				},
 			},
 			lampState: {
@@ -1264,7 +1316,8 @@ class PJInstance extends InstanceBase {
 					},
 				],
 				callback: async (feedback, context) => {
-					return this.projector.lamps[feedback.options.lamp].on == (feedback.options.opt == '1' ? 'On' : 'Off')
+					const lamp = this.projector.lamps[Number(feedback.options.lamp) - 1]
+					return lamp?.on == (feedback.options.opt == '1' ? 'On' : 'Off')
 				},
 			},
 			muteState: {
@@ -1351,29 +1404,29 @@ class PJInstance extends InstanceBase {
 		//any class
 
 		//Query Projector Name
-		await this.sendCmd('%1NAME ?')
+		this.sendCmd('%1NAME ?')
 		//Query Projector Manufacturer
-		await this.sendCmd('%1INF1 ?')
+		this.sendCmd('%1INF1 ?')
 		//Query Projector Product Name
-		await this.sendCmd('%1INF2 ?')
+		this.sendCmd('%1INF2 ?')
 		//Query Projector Product Name
-		await this.sendCmd('%1INFO ?')
+		this.sendCmd('%1INFO ?')
 
 		if (this.projector.powerState === '1' && this.needInputs) {
-			await this.sendCmd(`%${this.projector.class}INST ?`)
+			this.sendCmd(`%${this.inputClass()}INST ?`)
 		}
 
 		if (this.projector.class === '2') {
 			//Query Serial Number
-			await this.sendCmd('%2SNUM ?')
+			this.sendCmd('%2SNUM ?')
 			//Query Software Version
-			await this.sendCmd('%2SVER ?')
+			this.sendCmd('%2SVER ?')
 			//Query Lamp Replacement
-			await this.sendCmd('%2RLMP ?')
+			this.sendCmd('%2RLMP ?')
 			//Query Filter Replacement
-			await this.sendCmd('%2RFIL ?')
+			this.sendCmd('%2RFIL ?')
 			//Query Recommended Resolution
-			await this.sendCmd('%2RRES ?')
+			this.sendCmd('%2RRES ?')
 		}
 	}
 
@@ -1408,36 +1461,36 @@ class PJInstance extends InstanceBase {
 		}
 
 		//Query Power
-		await this.sendCmd('%1POWR ?')
+		this.sendCmd('%1POWR ?')
 		//Query Error Status
-		await this.sendCmd('%1ERST ?')
+		this.sendCmd('%1ERST ?')
 
 		//Query Lamp
 		// -- I was going to add this to the 10 minute check
 		// -- but the response includes the lamp on status
 		// Laser PJ does not have a 'lamp'
 		if (!this.projector.isLaser) {
-			await this.sendCmd('%1LAMP ?')
+			this.sendCmd('%1LAMP ?')
 		}
 
 		//Query Mute Status and input (only valid if PJ is on)
 		if (this.projector.powerState == '1') {
-			await this.sendCmd('%1AVMT ?')
-			await this.sendCmd(`%${this.projector.class}INPT ?`)
+			this.sendCmd('%1AVMT ?')
+			this.sendCmd(`%${this.inputClass()}INPT ?`)
 
 			if (this.needInputs) {
-				await this.sendCmd(`%${this.projector.class}INST ?`)
+				this.sendCmd(`%${this.inputClass()}INST ?`)
 			}
 		}
 
 		//Class 2 Queries
 		if (this.projector.class === '2') {
 			//Query Freeze Status (only if PJ is on)
-			if (this.projector.powerState == '1') {
+			if (this.projector.powerState == '1' && !this.unsupported.has('%2FREZ')) {
 				this.sendCmd('%2FREZ ?')
 			}
 			//Query Filter Usage
-			if (checkHours) {
+			if (checkHours && !this.unsupported.has('%2FILT')) {
 				this.sendCmd('%2FILT ?')
 			}
 		}
@@ -1452,8 +1505,7 @@ class PJInstance extends InstanceBase {
 		this.haveNames = 0
 		for (const element of inputs) {
 			this.projector.inputNames.push({ id: element, label: null })
-			await this.sendCmd('%2INNM ?' + element)
+			this.sendCmd('%2INNM ?' + element)
 		}
 	}
 }
-runEntrypoint(PJInstance, UpgradeScripts)
